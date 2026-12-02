@@ -10,6 +10,7 @@ from .valve_terms import service as recall
 from .coupling_gate import service as gate
 from .pressure_order import service as order
 from .depot_issue import service as dispatch
+from .shift_followup import service as followup
 
 
 class ValveDesk:
@@ -53,24 +54,89 @@ class ValveDesk:
         session = wording(envelope.get('session', ''),'session',80)
         turn = integer(envelope.get('turn',0),'turn')
         anchor = ''
-        if frame.catalog_revision.cursor == head and session and turn:
+        if session and turn:
             anchor = self.store.contextual_hint(actor.key,session,turn,head,visibility)
         query = intake.preflight(envelope,actor,frame,now,anchor)
         entry = sources.resolve(frame,query)
         admitted, denials = gate.filter_records(query,entry,frame)
         offers = recall.retrieve(query,entry,admitted,frame)
-        return query, frame, entry, admitted, denials, offers, visibility
+        scope = followup.requisition_scope(frame, query)
+        return query, frame, entry, admitted, denials, offers, visibility, anchor, scope, head
 
     def decide(self, raw, actor):
-        query, frame, entry, admitted, denials, offers, visibility = self._read(raw, actor)
+        query, frame, entry, admitted, denials, offers, visibility, anchor, scope, head = self._read(raw, actor)
+        clue = followup.clue_key(query)
+        continuity = self._release_continuity(query, frame, scope, head, anchor)
+        # Same-shift retry with an unchanged clue reuses the existing receipt.
+        # A new clue (or a non-session request) always opens a fresh receipt.
+        if query.session and anchor and followup.repeats_clue(anchor, query):
+            carried_scope = followup.carried_scope(anchor)
+            carried = self.store.prior_thread_receipt(actor.key, query.session, clue, query.turn)
+            # A same-clue retry only reuses the receipt when the requisition's
+            # catalog inputs are unchanged. A re-edition that touches this
+            # requisition forces a fresh decision even though the clue is the
+            # same, so a withdrawn valve can never be re-issued from an old slip.
+            if carried is not None and carried.get('scope_digest') == scope.digest and carried_scope == scope.digest:
+                # The stored receipt stays byte-identical (no new receipt), but
+                # the thread still advances to this turn and the caller learns
+                # whether the current release affects this requisition.
+                turn_anchor = followup.scope_anchor(frame, query)
+                self.store.touch_thread(actor.key, query.session, query.turn,
+                                        visibility, turn_anchor, frame.catalog_revision.cursor)
+                reused = dict(carried)
+                reused['release_continuity'] = continuity
+                return reused
         choice = order.rank(query,offers,entry,frame)
         overview = recall.compare_recall(query,offers)
         overview['index_digest'] = recall.index_identity(entry,admitted)
         payload, next_anchor = dispatch.finalize(query,choice,entry,frame,overview,denials)
         request_id = dispatch.receipt_identity(raw,query,entry.catalog_revision)
+        payload['release_continuity'] = continuity
+        payload['scope_digest'] = scope.digest
+        payload['clue_digest'] = clue
+        turn_anchor = followup.scope_anchor(frame, query)
         receipt = dispatch.seal_receipt(payload,request_id)
-        next_turn = (query.session,query.turn,visibility,next_anchor) if query.session else None
-        return self.store.record(actor.key,request_id,entry.catalog_revision,receipt,next_turn)
+        next_turn = (query.session,query.turn,visibility,turn_anchor) if query.session else None
+        thread = (query.session, clue, query.turn) if query.session else None
+        return self.store.record(actor.key,request_id,entry.catalog_revision,receipt,next_turn,thread)
+
+    def _release_continuity(self, query, frame, scope, head, anchor):
+        """Compare the current release against the scope the thread last saw.
+
+        Replay requests have no conversation anchor: they simply report the
+        current scope without comparing, so history can never rewrite the
+        shift's follow-up record.
+        """
+        report = {'cursor': frame.catalog_revision.cursor,
+                  'generation': frame.catalog_revision.generation,
+                  'scope_digest': scope.digest,
+                  'continuity': 'current-release',
+                  'affected_areas': []}
+        if not anchor:
+            return report
+        carried = followup.carried_scope(anchor)
+        if not carried:
+            return report
+        previous_cursor = self.store.thread_cursor(query.actor.key, query.session)
+        if carried == scope.digest:
+            # Same requisition inputs, even if a new cursor was published:
+            # the half-finished lookup can carry on.
+            report['continuity'] = 'scope-unaffected'
+            if previous_cursor is not None:
+                report['previous_cursor'] = previous_cursor
+            return report
+        # The scope changed. Locate the frame the anchor was built on to name
+        # the affected areas, falling back to a generic marker.
+        if previous_cursor is not None and previous_cursor != frame.catalog_revision.cursor:
+            prior_frame, _ = self.store.frame_at_cursor(previous_cursor)
+            verdict = followup.assess_impact(prior_frame, frame, query)
+            report.update(verdict.as_report())
+        else:
+            report['previous_cursor'] = previous_cursor
+            report['previous_scope_digest'] = carried
+            report['continuity'] = 'recheck-required'
+            report['affected_areas'] = ['scope-changed']
+        return report
 
     def batch(self, body, actor):
         submitted = rows(body, 'queries', 30)
@@ -88,14 +154,16 @@ class ValveDesk:
     def diagnostics(self, raw, actor):
         if not actor.operator:
             raise InputError('diagnostics require operator role')
-        query, frame, state, allowed, denials, offers, _ = self._read(raw,actor)
+        query, frame, state, allowed, denials, offers, _scope_info = self._read(raw,actor)[:7]
         assigned = order.rank(query,offers,state,frame)
         gate_info = gate.inspect_gate(query,state,frame)
         gate_info['active_withdrawals'] = gate.hold_overview(frame,query.at)
         gate_info['totals'] = gate.exclusion_counts(state,allowed,denials)
+        scope = followup.requisition_scope(frame, query)
         return {'intake':intake.inspect(raw,actor,frame,query.at),'source':sources.inventory(frame,query),
                 'gate':gate_info,'recall':recall.diagnose(query,state,allowed,frame),
                 'ranking':order.explain_order(offers,assigned,query.limit),
+                'requisition_scope':scope.digest,
                 'released_cursor':frame.catalog_revision.cursor}
 
 

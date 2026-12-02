@@ -41,6 +41,10 @@ def active_table(frame, at, region):
 def interpret(query, frame, hint):
     region = wording(query.repair_specs.get('zone', ''), 'zone', 64)
     rules, diagnostics = active_table(frame, query.at, region)
+    if hint:
+        # A turn anchor means this request continues a shift thread; record it
+        # so receipts can distinguish follow-ups from first-time lookups.
+        diagnostics.append('follow-up-anchor-present')
     original = query.plate_terms
     rewritten = []
     location = 0

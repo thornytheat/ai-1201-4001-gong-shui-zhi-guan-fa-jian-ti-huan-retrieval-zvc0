@@ -22,7 +22,10 @@ class MaintenanceLedger:
                 CREATE INDEX IF NOT EXISTS activation_clock ON activations(at, cursor);
                 CREATE TABLE IF NOT EXISTS receipts (
                     actor TEXT NOT NULL, request TEXT NOT NULL, cursor INTEGER NOT NULL,
-                    body TEXT NOT NULL, PRIMARY KEY(actor, request, cursor));
+                    body TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
+                    clue TEXT NOT NULL DEFAULT '', turn INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(actor, request, cursor));
+                CREATE INDEX IF NOT EXISTS receipt_thread ON receipts(actor, session, turn);
                 CREATE TABLE IF NOT EXISTS conversations (
                     actor TEXT NOT NULL, session TEXT NOT NULL, cursor INTEGER NOT NULL,
                     turn INTEGER NOT NULL, visibility TEXT NOT NULL, anchor TEXT NOT NULL,
@@ -103,6 +106,17 @@ class MaintenanceLedger:
             version, digest, data, _ = self._edition(db, selection[1])
             return ValveCatalogView(ValveEdition(selection[0], version, digest), data), active[0]
 
+    def frame_at_cursor(self, cursor):
+        """Resolve the exact release activated at a publication cursor."""
+        with self.connect() as db:
+            db.execute('BEGIN')
+            active = self.latest(db)
+            selection = db.execute('SELECT at,edition FROM activations WHERE cursor=?', (cursor,)).fetchone()
+            if selection is None:
+                raise InputError('unknown release cursor')
+            version, digest, data, _ = self._edition(db, selection[1])
+            return ValveCatalogView(ValveEdition(cursor, version, digest), data), active[0] if active else 0
+
     def status(self):
         with self.connect() as db:
             current = self.latest(db)
@@ -115,16 +129,62 @@ class MaintenanceLedger:
                 'SELECT cursor,at,edition,operation FROM activations ORDER BY cursor DESC LIMIT 50')]
 
     def contextual_hint(self, actor, session, turn, cursor, visibility):
+        """Anchor for the immediately preceding turn of a shift thread.
+
+        The turn/visibility check guarantees a strict in-thread sequence. The
+        cursor is reported separately rather than required to match: a catalog
+        re-edition mid-shift must not erase the thread's last clue, otherwise a
+        same-clue retry after the switch could no longer be recognised.
+        """
         if not session:
             return ''
         with self.connect() as db:
             row = db.execute('SELECT cursor,turn,visibility,anchor FROM conversations WHERE actor=? AND session=?',
                              (actor, session)).fetchone()
-        if row and row[:3] == (cursor, turn - 1, visibility):
+        if row and row[1] == turn - 1 and row[2] == visibility:
             return row[3]
         return ''
 
-    def record(self, actor, request, catalog_revision, reply, conversation=None):
+    def thread_cursor(self, actor, session):
+        if not session:
+            return None
+        with self.connect() as db:
+            row = db.execute('SELECT cursor FROM conversations WHERE actor=? AND session=?',
+                             (actor, session)).fetchone()
+        return row[0] if row else None
+
+    def prior_thread_receipt(self, actor, session, clue, turn):
+        """Newest receipt for the same shift thread and clue at an earlier turn.
+
+        A retry that carries no new clue reuses this receipt instead of opening
+        a new one. Replays (no session) never look here.
+        """
+        if not session:
+            return None
+        with self.connect() as db:
+            row = db.execute('''SELECT body FROM receipts
+                WHERE actor=? AND session=? AND clue=? AND turn<?
+                ORDER BY turn DESC, cursor DESC LIMIT 1''',
+                             (actor, session, clue, turn)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def touch_thread(self, actor, session, turn, visibility, anchor, cursor):
+        """Advance a shift thread even when the receipt itself is reused.
+
+        A same-clue retry creates no new receipt, but the conversation must
+        still move to the new turn so the next turn resolves its anchor.
+        """
+        if not session:
+            return
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('''INSERT INTO conversations VALUES (?,?,?,?,?,?)
+                ON CONFLICT(actor,session) DO UPDATE SET cursor=excluded.cursor, turn=excluded.turn,
+                    visibility=excluded.visibility, anchor=excluded.anchor
+                WHERE excluded.turn > conversations.turn''',
+                       (actor, session, cursor, turn, visibility, anchor))
+
+    def record(self, actor, request, catalog_revision, reply, conversation=None, thread=None):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             existing = db.execute('SELECT body FROM receipts WHERE actor=? AND request=? AND cursor=?',
@@ -132,16 +192,23 @@ class MaintenanceLedger:
             if existing:
                 return json.loads(existing[0])
             payload = canonical(reply)
-            db.execute('INSERT INTO receipts VALUES (?,?,?,?)', (actor, request, catalog_revision.cursor, payload))
+            session = thread[0] if thread else ''
+            clue = thread[1] if thread else ''
+            turn = thread[2] if thread else 0
+            db.execute('INSERT INTO receipts VALUES (?,?,?,?,?,?,?)',
+                       (actor, request, catalog_revision.cursor, payload, session, clue, turn))
             if conversation:
                 latest = self.latest(db)
                 if not latest or latest[0] != catalog_revision.cursor:
                     return json.loads(payload)
                 session, turn, visibility, anchor = conversation
+                # Turn sequencing is enforced by contextual_hint when the next
+                # turn reads the anchor, so a later turn always advances the
+                # thread here -- including across a mid-shift re-edition, where
+                # the cursor moves forward and the old guard would freeze it.
                 db.execute('''INSERT INTO conversations VALUES (?,?,?,?,?,?)
                     ON CONFLICT(actor,session) DO UPDATE SET cursor=excluded.cursor, turn=excluded.turn,
                         visibility=excluded.visibility, anchor=excluded.anchor
-                    WHERE (excluded.cursor > conversations.cursor) OR
-                          (excluded.cursor = conversations.cursor AND excluded.turn > conversations.turn)''',
+                    WHERE excluded.turn > conversations.turn''',
                            (actor, session, catalog_revision.cursor, turn, visibility, anchor))
         return json.loads(payload)

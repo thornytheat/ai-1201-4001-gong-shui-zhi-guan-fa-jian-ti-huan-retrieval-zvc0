@@ -40,9 +40,16 @@ def audit_receipt(payload):
     ready = payload['status'] != 'manual-review'
     if ready != bool(items) or len(set(keys)) != len(keys):
         raise InputError('inconsistent receipt decision')
+    # Every line of one receipt is proven against one catalog release.
+    if not payload.get('edition_digest') or 'cursor' not in payload:
+        raise InputError('receipt missing its catalog release provenance')
+    continuity = payload.get('release_continuity') or {}
+    if continuity and continuity.get('cursor') != payload['cursor']:
+        raise InputError('receipt mixes catalog releases')
     return {'unique_references':len(set(keys)), 'manual':not ready,
             'record_reasons':sum(count for code,count in marks.items() if code != 'invalid-restriction'),
-            'generation_proven':bool(payload['edition_digest']), 'operation_metrics':len(checked)}
+            'generation_proven':bool(payload['edition_digest']), 'operation_metrics':len(checked),
+            'release_cursor':payload['cursor']}
 
 
 def summarize_batch(replies):
@@ -63,6 +70,14 @@ def replay_summary(replies):
     totals['manual_decisions'] = sum(row['manual'] for row in decisions)
     totals['excluded_rows'] = sum(row['record_reasons'] for row in decisions)
     totals['items_per_decision'] = totals['selected_rows']/len(decisions) if decisions else 0
+    # A batch summary is only published against one catalog edition. Each
+    # individual receipt stays bound to its own release; the summary refuses
+    # to merge receipts drawn from different releases.
+    cursors = {receipt['cursor'] for receipt in replies}
+    totals['single_release'] = len(cursors) == 1
+    totals['release_cursor'] = next(iter(cursors)) if len(cursors) == 1 else None
+    if len(cursors) > 1:
+        raise InputError('batch reconciliation cannot span multiple catalog releases')
     return totals
 
 

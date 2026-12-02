@@ -17,6 +17,17 @@
 回滚请求提供 `expected_cursor`、`generation`、`effective`。回滚产生新游标，保留中间发布历史。
 回执包含游标、来源摘要、原因码、匹配证据和实际业务行动。需要转人工时 `status` 为 `manual-review`。
 
+## 当班续问与换版影响
+
+`session` 与正整数 `turn` 一起出现时，请求属于同班次的一轮续问。回执额外携带：
+
+- `clue_digest`：线索指纹，覆盖原文、归一工况与 `limit`。同班次同线索重试不新增回执，复用原回执；线索变化立即另开回执。
+- `scope_digest`：领料作用域指纹，只覆盖该请求实际读取的在版可见卡片、生效别名、限制、检索/排序配置与排序信号。
+- `release_continuity`：换版影响结论。`current-release` 表示线程首问或无锚点回放；`scope-unaffected` 表示新发布未触及本领料作用域，已查结果可继续；`recheck-required` 表示作用域命中，必须重查并另开回执，`affected_areas` 给出 `catalog-records`、`alias-rules`、`restrictions`、`configuration`、`ranking-signals`、`rewritten-terms` 中的受影响分区。
+
+换版是否作废已查结果由作用域指纹比对决定，与发布游标本身无关：只改动无关或未生效档案的发布不会迫使整批重查。显式 `at` 的回放不带会话锚点，不读取也不写回续问表，不能改写当班续问记录。
+每张回执的全部条目与 `reconciliation` 汇总只能出自同一版目录；批量汇总若混入不同游标的回执将返回 400，不产生跨版汇总。
+
 ## 身份与部署
 
 `OPERATOR_KEY` 提供运营密钥。`READER_KEYS` 为 JSON 对象，键是读取密钥，值形如 `{"id":"reader-01","roles":["membership"]}`。
